@@ -1,0 +1,23 @@
+[package]
+name = "async-compact"
+version = "0.4.0"
+edition = "2024"
+description = "Task policy for DSH background compaction"
+publish = false
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = ["-Oz"]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+serde-wasm-bindgen = "0.6"
+wasm-bindgen = "0.2"
+
+[profile.release]
+opt-level = "s"
+lto = true

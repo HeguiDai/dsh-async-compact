@@ -1,0 +1,14 @@
+{
+  "overrides": [
+    {
+      "files": "*.{js,mjs}",
+      "options": {
+        "printWidth": 100,
+        "singleQuote": true,
+        "semi": false,
+        "trailingComma": "none",
+        "arrowParens": "avoid"
+      }
+    }
+  ]
+}

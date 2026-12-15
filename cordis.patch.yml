@@ -1,0 +1,4 @@
+- insert:
+    - id: dsh-async-compact
+      name: dsh-async-compact
+      config: {}

@@ -1,0 +1,6 @@
+{
+    "meta": {
+        "title": "异步上下文压缩",
+        "description": "Web 中 /压缩 和 /compact 默认后台运行。用 /同步压缩 或 /compact-sync 等待原生结果。"
+    }
+}

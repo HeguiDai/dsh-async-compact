@@ -1,0 +1,6 @@
+{
+    "meta": {
+        "title": "Async compact",
+        "description": "In Web, /compact runs in the background. Use /compact-sync to wait for the native result."
+    }
+}
