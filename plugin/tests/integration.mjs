@@ -1,12 +1,15 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { setImmediate as tick } from 'node:timers/promises'
-import { apply } from './index.js'
-import { CompactJob } from './pkg/async_compact.js'
+import { pathToFileURL } from 'node:url'
+import { join } from 'node:path'
 import { readFile } from 'node:fs/promises'
 import { runInNewContext } from 'node:vm'
 import { createRequire } from 'node:module'
 
+const packageDir = process.env.TEST_PACKAGE_DIR
+assert.ok(packageDir, 'Run cargo xtask test to prepare the test package')
+const plugin = await import(pathToFileURL(join(packageDir, 'index.js')).href)
 const root = process.env.DSH_INSTALL_DIR
 const req = createRequire(`${root}/package.json`)
 const { CommandRuntime } = req('@deepseek-ai/dsh-commands')
@@ -66,7 +69,7 @@ function setup() {
     }
   }
   native.apply(ctx)
-  apply(ctx)
+  plugin.apply(ctx)
   const client = new AbortController()
   const agent = {
     status: 'idle',
@@ -101,6 +104,7 @@ function setup() {
     })
   return {
     submit,
+    service: ctx.asyncCompact,
     commands,
     client,
     calls,
@@ -118,6 +122,53 @@ class MapWithHistory extends Map {
     return false
   }
 }
+
+test('提交拒绝返回业务回执，桥接故障原样抛出', async t => {
+  const a = setup()
+  t.after(a.close)
+  assert.deepEqual(a.service.submit(a.agent, AbortSignal.abort()), {
+    kind: 'error',
+    text: '未提交后台压缩。'
+  })
+  assert.equal(a.service.host.active, 0)
+  const bridgeFailure = new Error('bridge failure')
+  a.service.host.submit = () => {
+    throw bridgeFailure
+  }
+  assert.throws(
+    () => a.service.submit(a.agent, a.client.signal),
+    error => error === bridgeFailure
+  )
+})
+
+test('命令明确返回的错误保留原文，缺失结果和异常使用兜底提示', async () => {
+  const fallback = '压缩异常，请查看原生命令记录。'
+  for (const [execute, expected] of [
+    [async () => ({ result: { kind: 'success', text: '已完成' } }), []],
+    [
+      async () => ({ result: { kind: 'error', text: 'AbortError: 引擎忙' } }),
+      ['AbortError: 引擎忙']
+    ],
+    [async () => ({ result: { kind: 'error', text: '' } }), [fallback]],
+    [async () => undefined, [fallback]],
+    [async () => Promise.reject(new Error('AbortError: 引擎忙')), [fallback]]
+  ]) {
+    const a = setup()
+    a.commands.execute = execute
+    try {
+      assert.deepEqual(await a.submit(), {
+        kind: 'success',
+        text: '已开始后台压缩，结果将在会话中显示。'
+      })
+      const deadline = performance.now() + 2000
+      while (a.service.host.active && performance.now() < deadline) await tick()
+      assert.equal(a.service.host.active, 0)
+      assert.deepEqual(a.warnings, expected)
+    } finally {
+      await a.close()
+    }
+  }
+})
 
 test('duplicate gets a native record; first job survives contention and disconnect', async () => {
   const a = setup()
@@ -177,46 +228,103 @@ test('parallel sessions keep independent jobs', async () => {
   await a.close()
   assert(a.calls[1].signal.aborted && a.calls[2].signal.aborted)
 })
-test('deadline independent of HTTP', async t => {
-  t.mock.timers.enable({ apis: ['setTimeout'] })
+test('shutdown rejects new work and waits for native settlement after abort', async () => {
   const a = setup()
+  const aborted = Promise.withResolvers()
+  const done = Promise.withResolvers()
+  a.commands.execute = (_, line, files, signal) => {
+    assert.equal(line, '/compact')
+    signal.addEventListener('abort', () => aborted.resolve(), { once: true })
+    return done.promise
+  }
   await a.submit()
-  t.mock.timers.tick(54_055)
-  await a.submit()
+  let closed = false
+  const closing = a.close().then(() => {
+    closed = true
+  })
+  await aborted.promise
+  assert.equal((await a.submit()).kind, 'error')
   await tick()
-  assert(!a.calls[0].signal.aborted)
-  t.mock.timers.tick(300_000 - 54_055)
-  await tick()
-  assert(a.calls[0].signal.aborted)
-  assert.match(a.warnings.at(-1), /5 分钟/)
-  await a.close()
+  assert.equal(closed, false)
+  assert.equal(a.service.host.active, 1)
+  done.resolve({ result: { kind: 'success' } })
+  await closing
+  assert.deepEqual(a.warnings, [])
+  assert.equal(a.service.host.active, 0)
 })
 
-test('each WASM job is released once on rejection, completion, failure and unload', async t => {
-  const free = t.mock.method(CompactJob.prototype, 'free')
+test('native task tracker drains after success, failure, rejection and unload', async () => {
   const a = setup()
+  const { host } = a.service
+  const idle = async () => {
+    const deadline = performance.now() + 2000
+    while (host.active && performance.now() < deadline) await tick()
+    assert.equal(host.active, 0)
+  }
+  assert.equal(a.service.submit(a.agent, AbortSignal.abort()).kind, 'error')
+  assert.equal(a.calls.length, 0)
   await a.submit()
-  assert.equal(free.mock.callCount(), 0)
+  assert.equal(host.active, 1)
   a.calls[0].resolve({ shadowedSeqs: [2], shadowedTokenCount: 50, summarySeq: 8 })
-  await tick()
+  await idle()
   assert.deepEqual(a.warnings, [])
-  assert.equal(free.mock.callCount(), 1)
   const execute = a.commands.execute
   a.commands.execute = () => {
     throw new Error('failed')
   }
   await a.submit()
-  await tick()
+  await idle()
   assert.match(a.warnings.at(-1), /压缩异常/)
-  assert.equal(free.mock.callCount(), 2)
   a.commands.execute = execute
   await a.submit()
   a.defs.delete('compact')
   assert.equal((await a.submit()).kind, 'error')
-  assert.equal(free.mock.callCount(), 3)
+  assert.equal(host.active, 1)
   await a.close()
-  assert.equal(free.mock.callCount(), 4)
-  assert.equal(new Set(free.mock.calls.map(c => c.this)).size, 4)
+  assert.equal(host.active, 0)
+  assert.match(a.warnings.at(-1), /插件停用/)
+})
+
+test('one instance draining does not stop another owner of the same image', async () => {
+  const a = setup()
+  const b = setup()
+  await a.submit()
+  await b.submit()
+  await a.close()
+  assert.equal(b.calls[0].signal.aborted, false)
+  assert.equal(b.service.host.active, 1)
+  assert.equal((await b.submit('other')).kind, 'success')
+  await b.close()
+  assert.ok(b.calls.every(c => c.signal.aborted))
+})
+
+test('Cordis disposal drains native work and reactivation creates a fresh host', async () => {
+  const ctx = new cordis.Context()
+  let aborts = 0
+  ctx.provide('commands', {
+    find: () => ({ definitionId: '@deepseek-ai/dsh-command-compact' }),
+    execute: (_, line, files, signal) =>
+      new Promise(resolve => {
+        signal.addEventListener(
+          'abort',
+          () => {
+            aborts++
+            resolve({ result: { kind: 'success' } })
+          },
+          { once: true }
+        )
+      })
+  })
+  for (let i = 1; i <= 20; i++) {
+    const fiber = await ctx.plugin(plugin)
+    const service = ctx.get('asyncCompact')
+    assert.equal(service.submit({}, new AbortController().signal).kind, 'success')
+    assert.equal(service.host.active, 1)
+    await fiber.dispose()
+    assert.equal(ctx.get('asyncCompact'), undefined)
+    assert.equal(service.host.active, 0)
+    assert.equal(aborts, i)
+  }
 })
 
 test('one sync row, native default, Chinese alias and disposal', async () => {
@@ -281,7 +389,7 @@ test('one sync row, native default, Chinese alias and disposal', async () => {
   }
   const icon = () => null
   const load = module => module.factory(() => ({ IconCompactOutlineRegular: icon })).apply(ctx)
-  runInNewContext(await readFile(new URL('./client.js', import.meta.url), 'utf8'), {
+  runInNewContext(await readFile(join(packageDir, 'client.js'), 'utf8'), {
     AbortController,
     window: { __ModuleLoader__: { load } }
   })
