@@ -1,0 +1,6 @@
+{
+    "meta": {
+        "title": "Async Context Compaction",
+        "description": "Run `/compact` asynchronously in DeepSeek Harness."
+    }
+}

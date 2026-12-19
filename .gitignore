@@ -1,4 +1,6 @@
-target/
+/target/
+/lib/
+/*.tgz
 dist/
 node_modules/
 

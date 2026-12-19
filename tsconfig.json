@@ -1,0 +1,20 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2024", "DOM"],
+    "module": "Preserve",
+    "skipLibCheck": true,
+    "strict": true,
+    "types": [],
+    "rootDir": "src",
+    "outDir": "lib",
+    "composite": true,
+    "declarationDir": "lib/types",
+    "noEmitOnError": true
+  },
+  "files": [],
+  "references": [
+    { "path": "./tsconfig.host.json" },
+    { "path": "./tsconfig.client.json" }
+  ]
+}
